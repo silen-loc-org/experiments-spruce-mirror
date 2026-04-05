@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use inquire::Text;
 use std::fs;
 use std::path::Path;
-use xshell::{Shell, cmd};
+use xshell::{cmd, Shell};
 
 #[derive(Parser)]
 #[command(name = "spruce")]
@@ -36,6 +36,7 @@ fn generate_dockerfile(
     project_name: &str,
     includes: &[String],
     additional_tools: &[String],
+    runtime_deps: &[String],
 ) -> String {
     let mut dockerfile = String::new();
 
@@ -80,6 +81,12 @@ fn generate_dockerfile(
     dockerfile.push_str("RUN apt-get update && apt-get install -y \\\n");
     dockerfile.push_str("    ca-certificates \\\n");
     dockerfile.push_str("    libssl3 \\\n");
+
+    // Add additional runtime dependencies
+    for dep in runtime_deps {
+        dockerfile.push_str(&format!("    {} \\\n", dep));
+    }
+
     dockerfile.push_str("    && rm -rf /var/lib/apt/lists/*\n\n");
 
     // Copy the binary from builder
@@ -219,6 +226,67 @@ fn ask_for_tools(
     Ok((selected, new_tools_added))
 }
 
+/// Ask user for additional runtime dependencies to install in the Dockerfile
+/// Returns the list of runtime deps and whether any new ones were added
+fn ask_for_runtime_deps(
+    existing_deps: &[String],
+) -> Result<(Vec<String>, bool), Box<dyn std::error::Error>> {
+    let mut selected = existing_deps.to_vec();
+    let mut new_deps_added = false;
+
+    println!("\n📦 Additional runtime dependencies:");
+    println!(
+        "   (Already configured: {})",
+        if existing_deps.is_empty() {
+            "none".to_string()
+        } else {
+            existing_deps.join(", ")
+        }
+    );
+
+    // Ask if user wants to add runtime deps
+    let should_add_deps = inquire::Confirm::new(
+        "Do you want to add additional runtime dependencies?",
+    )
+    .with_default(false)
+    .with_help_message(
+        "These are apt packages that will be installed in the runtime stage (not build stage)",
+    )
+    .prompt()?;
+
+    if should_add_deps {
+        loop {
+            let dep: String = Text::new("Enter runtime dependency (or press Enter to finish):")
+                .with_help_message("Example: postgresql-client, redis-tools")
+                .prompt()?;
+
+            let dep = dep.trim();
+            if dep.is_empty() {
+                break;
+            }
+
+            if !selected.contains(&dep.to_string()) {
+                selected.push(dep.to_string());
+                new_deps_added = true;
+                println!("  ✓ Added '{}' to runtime dependencies", dep);
+            } else {
+                println!("  '{}' is already in the list", dep);
+            }
+
+            // Ask if they want to add more
+            let add_more = inquire::Confirm::new("Add another runtime dependency?")
+                .with_default(true)
+                .prompt()?;
+
+            if !add_more {
+                break;
+            }
+        }
+    }
+
+    Ok((selected, new_deps_added))
+}
+
 /// Ask user which files to include, one by one
 /// Returns the list of selected files and whether any new files were added
 fn ask_for_files(
@@ -335,11 +403,25 @@ fn init(namespace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
         })
         .unwrap_or_default();
 
+    let existing_runtime_deps: Vec<String> = cargo_toml
+        .get("spruce")
+        .and_then(|s| s.get("runtime_deps"))
+        .and_then(|d| d.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+
     // Ask for files to include (only new ones if re-running)
     let (includes, _new_files_added) = ask_for_files(&existing_includes)?;
 
     // Ask for additional tools to install
     let (additional_tools, _new_tools_added) = ask_for_tools(&existing_tools)?;
+
+    // Ask for additional runtime dependencies
+    let (runtime_deps, _new_runtime_deps_added) = ask_for_runtime_deps(&existing_runtime_deps)?;
 
     // Add or update [spruce] section with namespace, mode, includes, and additional_tools
     let mut spruce_table = toml::map::Map::new();
@@ -364,6 +446,16 @@ fn init(namespace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     spruce_table.insert(
         "additional_tools".to_string(),
         toml::Value::Array(tools_array),
+    );
+
+    // Store runtime_deps as an array
+    let runtime_deps_array: Vec<toml::Value> = runtime_deps
+        .iter()
+        .map(|s| toml::Value::String(s.clone()))
+        .collect();
+    spruce_table.insert(
+        "runtime_deps".to_string(),
+        toml::Value::Array(runtime_deps_array),
     );
 
     if let toml::Value::Table(ref mut table) = cargo_toml {
@@ -407,7 +499,7 @@ fn init(namespace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
 
         if overwrite {
             let dockerfile_content =
-                generate_dockerfile(&project_name, &includes, &additional_tools);
+                generate_dockerfile(&project_name, &includes, &additional_tools, &runtime_deps);
             fs::write("Dockerfile", dockerfile_content)?;
             println!("✓ Overwrote Dockerfile");
         } else {
@@ -415,7 +507,8 @@ fn init(namespace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
         }
     } else {
         // Generate new Dockerfile from template
-        let dockerfile_content = generate_dockerfile(&project_name, &includes, &additional_tools);
+        let dockerfile_content =
+            generate_dockerfile(&project_name, &includes, &additional_tools, &runtime_deps);
         fs::write("Dockerfile", dockerfile_content)?;
         println!("✓ Created Dockerfile");
     }
@@ -687,7 +780,7 @@ mod tests {
 
     #[test]
     fn test_generate_dockerfile_without_additional_tools() {
-        let dockerfile = generate_dockerfile("myapp", &["src".to_string()], &[]);
+        let dockerfile = generate_dockerfile("myapp", &["src".to_string()], &[], &[]);
 
         // Check that default dependencies are present
         assert!(dockerfile.contains("pkg-config"));
@@ -706,7 +799,7 @@ mod tests {
     #[test]
     fn test_generate_dockerfile_with_additional_tools() {
         let tools = vec!["curl".to_string(), "jq".to_string(), "git".to_string()];
-        let dockerfile = generate_dockerfile("myapp", &["src".to_string()], &tools);
+        let dockerfile = generate_dockerfile("myapp", &["src".to_string()], &tools, &[]);
 
         // Check that default dependencies are present
         assert!(dockerfile.contains("pkg-config"));
@@ -716,6 +809,24 @@ mod tests {
         assert!(dockerfile.contains("curl"));
         assert!(dockerfile.contains("jq"));
         assert!(dockerfile.contains("git"));
+
+        // Check structure
+        assert!(dockerfile.contains("FROM rust:slim-bookworm AS builder"));
+        assert!(dockerfile.contains("FROM debian:bookworm-slim"));
+    }
+
+    #[test]
+    fn test_generate_dockerfile_with_runtime_deps() {
+        let runtime_deps = vec!["postgresql-client".to_string(), "redis-tools".to_string()];
+        let dockerfile = generate_dockerfile("myapp", &["src".to_string()], &[], &runtime_deps);
+
+        // Check that default runtime dependencies are present
+        assert!(dockerfile.contains("ca-certificates"));
+        assert!(dockerfile.contains("libssl3"));
+
+        // Check that additional runtime deps are present in the runtime stage
+        assert!(dockerfile.contains("postgresql-client"));
+        assert!(dockerfile.contains("redis-tools"));
 
         // Check structure
         assert!(dockerfile.contains("FROM rust:slim-bookworm AS builder"));
