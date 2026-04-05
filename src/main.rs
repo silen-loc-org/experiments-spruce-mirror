@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use inquire::Text;
 use std::fs;
 use std::path::Path;
-use xshell::{cmd, Shell};
+use xshell::{Shell, cmd};
 
 #[derive(Parser)]
 #[command(name = "spruce")]
@@ -32,7 +32,11 @@ enum Commands {
 }
 
 /// Generate Dockerfile content based on includes list
-fn generate_dockerfile(project_name: &str, includes: &[String]) -> String {
+fn generate_dockerfile(
+    project_name: &str,
+    includes: &[String],
+    additional_tools: &[String],
+) -> String {
     let mut dockerfile = String::new();
 
     // Build stage
@@ -43,6 +47,12 @@ fn generate_dockerfile(project_name: &str, includes: &[String]) -> String {
     dockerfile.push_str("RUN apt-get update && apt-get install -y \\\n");
     dockerfile.push_str("    pkg-config \\\n");
     dockerfile.push_str("    libssl-dev \\\n");
+
+    // Add additional tools to build stage
+    for tool in additional_tools {
+        dockerfile.push_str(&format!("    {} \\\n", tool));
+    }
+
     dockerfile.push_str("    && rm -rf /var/lib/apt/lists/*\n\n");
 
     // Copy dependency files first for better caching
@@ -149,6 +159,66 @@ fn discover_files() -> Vec<String> {
     files
 }
 
+/// Ask user for additional tools to install in the Dockerfile
+/// Returns the list of tools (e.g., ["curl", "jq"]) and whether any new tools were added
+fn ask_for_tools(
+    existing_tools: &[String],
+) -> Result<(Vec<String>, bool), Box<dyn std::error::Error>> {
+    let mut selected = existing_tools.to_vec();
+    let mut new_tools_added = false;
+
+    println!("\n🔧 Additional tools installation:");
+    println!(
+        "   (Already configured: {})",
+        if existing_tools.is_empty() {
+            "none".to_string()
+        } else {
+            existing_tools.join(", ")
+        }
+    );
+
+    // Ask if user wants to add tools
+    let should_add_tools =
+        inquire::Confirm::new("Do you want to add additional tools to install in the Dockerfile?")
+            .with_default(false)
+            .with_help_message(
+                "These are apt packages that will be installed during the build stage",
+            )
+            .prompt()?;
+
+    if should_add_tools {
+        loop {
+            let tool: String = Text::new("Enter tool name (or press Enter to finish):")
+                .with_help_message("Example: curl, jq, vim, git")
+                .prompt()?;
+
+            let tool = tool.trim();
+            if tool.is_empty() {
+                break;
+            }
+
+            if !selected.contains(&tool.to_string()) {
+                selected.push(tool.to_string());
+                new_tools_added = true;
+                println!("  ✓ Added '{}' to additional tools", tool);
+            } else {
+                println!("  '{}' is already in the list", tool);
+            }
+
+            // Ask if they want to add more
+            let add_more = inquire::Confirm::new("Add another tool?")
+                .with_default(true)
+                .prompt()?;
+
+            if !add_more {
+                break;
+            }
+        }
+    }
+
+    Ok((selected, new_tools_added))
+}
+
 /// Ask user which files to include, one by one
 /// Returns the list of selected files and whether any new files were added
 fn ask_for_files(
@@ -242,7 +312,7 @@ fn init(namespace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("Could not find package name in Cargo.toml")?
         .to_string();
 
-    // Check if [spruce] section already exists and get existing includes
+    // Check if [spruce] section already exists and get existing includes and tools
     let existing_includes: Vec<String> = cargo_toml
         .get("spruce")
         .and_then(|s| s.get("includes"))
@@ -254,10 +324,24 @@ fn init(namespace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
         })
         .unwrap_or_default();
 
+    let existing_tools: Vec<String> = cargo_toml
+        .get("spruce")
+        .and_then(|s| s.get("additional_tools"))
+        .and_then(|t| t.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+
     // Ask for files to include (only new ones if re-running)
     let (includes, _new_files_added) = ask_for_files(&existing_includes)?;
 
-    // Add or update [spruce] section with namespace, mode, and includes
+    // Ask for additional tools to install
+    let (additional_tools, _new_tools_added) = ask_for_tools(&existing_tools)?;
+
+    // Add or update [spruce] section with namespace, mode, includes, and additional_tools
     let mut spruce_table = toml::map::Map::new();
     spruce_table.insert(
         "namespace".to_string(),
@@ -271,6 +355,16 @@ fn init(namespace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
         .map(|s| toml::Value::String(s.clone()))
         .collect();
     spruce_table.insert("includes".to_string(), toml::Value::Array(includes_array));
+
+    // Store additional_tools as an array
+    let tools_array: Vec<toml::Value> = additional_tools
+        .iter()
+        .map(|s| toml::Value::String(s.clone()))
+        .collect();
+    spruce_table.insert(
+        "additional_tools".to_string(),
+        toml::Value::Array(tools_array),
+    );
 
     if let toml::Value::Table(ref mut table) = cargo_toml {
         table.insert("spruce".to_string(), toml::Value::Table(spruce_table));
@@ -291,6 +385,16 @@ fn init(namespace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 .join(", ")
         );
     }
+    if !additional_tools.is_empty() {
+        println!(
+            "  additional_tools = [{}]",
+            additional_tools
+                .iter()
+                .map(|s| format!("'{}'", s))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
 
     // Handle Dockerfile
     let dockerfile_exists = Path::new("Dockerfile").exists();
@@ -302,7 +406,8 @@ fn init(namespace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
             .prompt()?;
 
         if overwrite {
-            let dockerfile_content = generate_dockerfile(&project_name, &includes);
+            let dockerfile_content =
+                generate_dockerfile(&project_name, &includes, &additional_tools);
             fs::write("Dockerfile", dockerfile_content)?;
             println!("✓ Overwrote Dockerfile");
         } else {
@@ -310,14 +415,14 @@ fn init(namespace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
         }
     } else {
         // Generate new Dockerfile from template
-        let dockerfile_content = generate_dockerfile(&project_name, &includes);
+        let dockerfile_content = generate_dockerfile(&project_name, &includes, &additional_tools);
         fs::write("Dockerfile", dockerfile_content)?;
         println!("✓ Created Dockerfile");
     }
 
     println!("\n🎉 Initialization complete!");
-    println!("   Image name: {}/{}", namespace, project_name);
-    println!("\nThe [spruce] section in Cargo.toml now contains:");
+    println!("   Image name: {}/{}\n", namespace, project_name);
+    println!("The [spruce] section in Cargo.toml now contains:");
     println!(
         "   namespace = \"{}\"  # Docker registry namespace",
         namespace
@@ -329,11 +434,17 @@ fn init(namespace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
             includes
         );
     }
+    if !additional_tools.is_empty() {
+        println!(
+            "   additional_tools = {:?}  # tools to install in Dockerfile",
+            additional_tools
+        );
+    }
     println!("\nNext steps:");
     println!("   - Run 'spruce build' to build the image");
     println!("   - Run 'spruce push' to push to the registry");
     println!("   - Run 'spruce mode <alpha|beta|normal>' to change mode");
-    println!("   - Run 'spruce init' again to add more files");
+    println!("   - Run 'spruce init' again to add more files or tools");
 
     Ok(())
 }
@@ -572,6 +683,43 @@ mod tests {
     fn test_bump_version_invalid_mode() {
         assert!(bump_version("1.2.3", "invalid").is_err());
         assert!(bump_version("1.2.3", "").is_err());
+    }
+
+    #[test]
+    fn test_generate_dockerfile_without_additional_tools() {
+        let dockerfile = generate_dockerfile("myapp", &["src".to_string()], &[]);
+
+        // Check that default dependencies are present
+        assert!(dockerfile.contains("pkg-config"));
+        assert!(dockerfile.contains("libssl-dev"));
+
+        // Check that no additional tools are present
+        assert!(!dockerfile.contains("curl"));
+        assert!(!dockerfile.contains("jq"));
+
+        // Check structure
+        assert!(dockerfile.contains("FROM rust:slim-bookworm AS builder"));
+        assert!(dockerfile.contains("FROM debian:bookworm-slim"));
+        assert!(dockerfile.contains("COPY --from=builder /app/target/release/myapp"));
+    }
+
+    #[test]
+    fn test_generate_dockerfile_with_additional_tools() {
+        let tools = vec!["curl".to_string(), "jq".to_string(), "git".to_string()];
+        let dockerfile = generate_dockerfile("myapp", &["src".to_string()], &tools);
+
+        // Check that default dependencies are present
+        assert!(dockerfile.contains("pkg-config"));
+        assert!(dockerfile.contains("libssl-dev"));
+
+        // Check that additional tools are present in the build stage
+        assert!(dockerfile.contains("curl"));
+        assert!(dockerfile.contains("jq"));
+        assert!(dockerfile.contains("git"));
+
+        // Check structure
+        assert!(dockerfile.contains("FROM rust:slim-bookworm AS builder"));
+        assert!(dockerfile.contains("FROM debian:bookworm-slim"));
     }
 }
 
@@ -830,5 +978,47 @@ serde = "1.0"
 
         let serialized = toml::to_string_pretty(&parsed).expect("Should serialize");
         println!("Without spruce section:\n{}", serialized);
+    }
+
+    #[test]
+    fn test_parse_cargo_toml_with_additional_tools() {
+        let cargo_toml = r#"[dependencies]
+serde = "1.0"
+
+[package]
+name = "test"
+version = "0.1.0"
+edition = "2024"
+
+[spruce]
+mode = "alpha"
+namespace = "test"
+additional_tools = ["curl", "jq", "vim"]
+"#;
+
+        let parsed: toml::Value = cargo_toml.parse().expect("Should parse");
+
+        let spruce = parsed.get("spruce").expect("Should have spruce section");
+        let tools = spruce
+            .get("additional_tools")
+            .and_then(|t| t.as_array())
+            .expect("Should have additional_tools array");
+
+        assert_eq!(tools.len(), 3);
+        assert_eq!(tools[0].as_str(), Some("curl"));
+        assert_eq!(tools[1].as_str(), Some("jq"));
+        assert_eq!(tools[2].as_str(), Some("vim"));
+
+        // Test roundtrip
+        let serialized = toml::to_string_pretty(&parsed).expect("Should serialize");
+        assert!(serialized.contains("additional_tools"));
+
+        let reparsed: toml::Value = serialized.parse().expect("Should reparse");
+        let spruce = reparsed.get("spruce").expect("Should have spruce section");
+        let tools = spruce
+            .get("additional_tools")
+            .and_then(|t| t.as_array())
+            .expect("Should have additional_tools array");
+        assert_eq!(tools.len(), 3);
     }
 }
