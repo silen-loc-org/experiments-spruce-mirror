@@ -1,0 +1,21 @@
+[dependencies]
+inquire = "0.9"
+toml = "0.8"
+xshell = "0.2"
+
+[dependencies.clap]
+features = ["derive"]
+version = "4"
+
+[dependencies.serde]
+features = ["derive"]
+version = "1.0"
+
+[package]
+edition = "2024"
+name = "spruce"
+version = "0.1.0"
+
+[spruce]
+mode = "alpha"
+namespace = "test"
