@@ -79,6 +79,10 @@ fn generate_dockerfile(project_name: &str, includes: &[String]) -> String {
         project_name
     ));
 
+    // Expose port 80
+    dockerfile.push_str("# Expose port 80\n");
+    dockerfile.push_str("EXPOSE 80\n\n");
+
     // Run the binary
     dockerfile.push_str("# Run the binary\n");
     dockerfile.push_str(&format!("ENTRYPOINT [\"./{}\"]\n", project_name));
