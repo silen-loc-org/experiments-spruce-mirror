@@ -31,48 +31,60 @@ enum Commands {
     },
 }
 
-const DOCKERFILE: &str = r#"# Build stage
-FROM rust:slim-bookworm AS builder
+/// Generate Dockerfile content based on includes list
+fn generate_dockerfile(project_name: &str, includes: &[String]) -> String {
+    let mut dockerfile = String::new();
 
-WORKDIR /app
+    // Build stage
+    dockerfile.push_str("# Build stage\n");
+    dockerfile.push_str("FROM rust:slim-bookworm AS builder\n\n");
+    dockerfile.push_str("WORKDIR /app\n\n");
+    dockerfile.push_str("# Install dependencies\n");
+    dockerfile.push_str("RUN apt-get update && apt-get install -y \\\n");
+    dockerfile.push_str("    pkg-config \\\n");
+    dockerfile.push_str("    libssl-dev \\\n");
+    dockerfile.push_str("    && rm -rf /var/lib/apt/lists/*\n\n");
 
-# Install dependencies
-RUN apt-get update && apt-get install -y \
-    pkg-config \
-    libssl-dev \
-    && rm -rf /var/lib/apt/lists/*
+    // Copy dependency files first for better caching
+    dockerfile.push_str("# Copy dependency files first for better caching\n");
+    dockerfile.push_str("COPY Cargo.toml Cargo.lock ./\n\n");
 
-# Copy dependency files first for better caching
-COPY Cargo.toml Cargo.lock ./
+    // Copy each included file/directory
+    if !includes.is_empty() {
+        dockerfile.push_str("# Copy included files and directories\n");
+        for item in includes {
+            dockerfile.push_str(&format!("COPY {} ./{}\n", item, item));
+        }
+        dockerfile.push_str("\n");
+    }
 
-# Create a dummy main.rs to build dependencies
-RUN mkdir src && echo "fn main() {}" > src/main.rs
-RUN cargo build --release && rm -rf src
+    // Build the project
+    dockerfile.push_str("# Build the project\n");
+    dockerfile.push_str("RUN cargo build --release\n\n");
 
-# Copy actual source code
-COPY src ./src
+    // Runtime stage
+    dockerfile.push_str("# Runtime stage\n");
+    dockerfile.push_str("FROM debian:bookworm-slim\n\n");
+    dockerfile.push_str("WORKDIR /app\n\n");
+    dockerfile.push_str("# Install runtime dependencies\n");
+    dockerfile.push_str("RUN apt-get update && apt-get install -y \\\n");
+    dockerfile.push_str("    ca-certificates \\\n");
+    dockerfile.push_str("    libssl3 \\\n");
+    dockerfile.push_str("    && rm -rf /var/lib/apt/lists/*\n\n");
 
-# Touch main.rs to force rebuild
-RUN touch src/main.rs
-RUN cargo build --release
+    // Copy the binary from builder
+    dockerfile.push_str("# Copy the binary from builder\n");
+    dockerfile.push_str(&format!(
+        "COPY --from=builder /app/target/release/{} /app/\n\n",
+        project_name
+    ));
 
-# Runtime stage
-FROM debian:bookworm-slim
+    // Run the binary
+    dockerfile.push_str("# Run the binary\n");
+    dockerfile.push_str(&format!("ENTRYPOINT [\"./{}\"]\n", project_name));
 
-WORKDIR /app
-
-# Install runtime dependencies
-RUN apt-get update && apt-get install -y \
-    ca-certificates \
-    libssl3 \
-    && rm -rf /var/lib/apt/lists/*
-
-# Copy the binary from builder
-COPY --from=builder /app/target/release/{{IMAGE_NAME}} /app/
-
-# Run the binary
-ENTRYPOINT ["./{{IMAGE_NAME}}"]
-"#;
+    dockerfile
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
@@ -85,6 +97,99 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+/// Discover files and directories in the current directory that could be included
+fn discover_files() -> Vec<String> {
+    let mut files = Vec::new();
+
+    // Files/directories to always ignore
+    const IGNORED: &[&str] = &[
+        "target",
+        "Dockerfile",
+        "dockerfile",
+        "Dockerfile.",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+        "compose.yml",
+        "compose.yaml",
+        ".dockerignore",
+    ];
+
+    if let Ok(entries) = fs::read_dir(".") {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+
+            // Skip hidden files
+            if name.starts_with('.') {
+                continue;
+            }
+
+            // Skip ignored files/directories
+            if IGNORED.iter().any(|&ignored| {
+                name == ignored
+                    || name.starts_with("Dockerfile.")
+                    || name.starts_with("dockerfile.")
+            }) {
+                continue;
+            }
+
+            files.push(name);
+        }
+    }
+
+    files.sort();
+    files
+}
+
+/// Ask user which files to include, one by one
+/// Returns the list of selected files and whether any new files were added
+fn ask_for_files(
+    existing_includes: &[String],
+) -> Result<(Vec<String>, bool), Box<dyn std::error::Error>> {
+    let available_files = discover_files();
+    let mut selected = existing_includes.to_vec();
+    let mut new_files_added = false;
+
+    // Filter out files that are already included
+    let new_files: Vec<String> = available_files
+        .into_iter()
+        .filter(|f| !existing_includes.contains(f))
+        .collect();
+
+    if new_files.is_empty() {
+        println!("  No new files to add.");
+        return Ok((selected, false));
+    }
+
+    println!("\n📁 Select files/directories to include in the Docker build:");
+    println!(
+        "   (Already included: {})",
+        if existing_includes.is_empty() {
+            "none".to_string()
+        } else {
+            existing_includes.join(", ")
+        }
+    );
+    println!();
+
+    for file in new_files {
+        let should_include = inquire::Confirm::new(&format!("Include '{}'?", file))
+            .with_default(false)
+            .prompt()?;
+
+        if should_include {
+            selected.push(file);
+            new_files_added = true;
+        }
+    }
+
+    Ok((selected, new_files_added))
+}
+
 fn init(namespace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     // Check if Cargo.toml exists
     if !Path::new("Cargo.toml").exists() {
@@ -94,14 +199,33 @@ fn init(namespace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
-    // Get namespace from argument or prompt
+    // Read Cargo.toml to check for existing namespace
+    let cargo_content = fs::read_to_string("Cargo.toml")?;
+    let mut cargo_toml: toml::Value = cargo_content.parse()?;
+
+    // Get namespace from argument, existing Cargo.toml, or prompt
     let namespace = match namespace {
         Some(ns) => ns,
-        None => Text::new("Enter the Docker namespace (e.g., your-dockerhub-username):")
-            .with_help_message("This will be used as the registry namespace")
-            .prompt()?
-            .trim()
-            .to_string(),
+        None => {
+            // Check if namespace already exists in [spruce] section
+            let existing_namespace = cargo_toml
+                .get("spruce")
+                .and_then(|s| s.get("namespace"))
+                .and_then(|n| n.as_str())
+                .map(String::from);
+
+            match existing_namespace {
+                Some(ns) => {
+                    println!("Using existing namespace from Cargo.toml: '{}'", ns);
+                    ns
+                }
+                None => Text::new("Enter the Docker namespace (e.g., your-dockerhub-username):")
+                    .with_help_message("This will be used as the registry namespace")
+                    .prompt()?
+                    .trim()
+                    .to_string(),
+            }
+        }
     };
 
     if namespace.is_empty() {
@@ -109,22 +233,40 @@ fn init(namespace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
-    // Read and update Cargo.toml
-    let cargo_content = fs::read_to_string("Cargo.toml")?;
-    let mut cargo_toml: toml::Value = cargo_content.parse()?;
-
     let project_name: String = cargo_toml["package"]["name"]
         .as_str()
         .ok_or("Could not find package name in Cargo.toml")?
         .to_string();
 
-    // Add or update [spruce] section with namespace and mode
+    // Check if [spruce] section already exists and get existing includes
+    let existing_includes: Vec<String> = cargo_toml
+        .get("spruce")
+        .and_then(|s| s.get("includes"))
+        .and_then(|i| i.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Ask for files to include (only new ones if re-running)
+    let (includes, _new_files_added) = ask_for_files(&existing_includes)?;
+
+    // Add or update [spruce] section with namespace, mode, and includes
     let mut spruce_table = toml::map::Map::new();
     spruce_table.insert(
         "namespace".to_string(),
         toml::Value::String(namespace.clone()),
     );
     spruce_table.insert("mode".to_string(), toml::Value::String("alpha".to_string()));
+
+    // Store includes as an array
+    let includes_array: Vec<toml::Value> = includes
+        .iter()
+        .map(|s| toml::Value::String(s.clone()))
+        .collect();
+    spruce_table.insert("includes".to_string(), toml::Value::Array(includes_array));
 
     if let toml::Value::Table(ref mut table) = cargo_toml {
         table.insert("spruce".to_string(), toml::Value::Table(spruce_table));
@@ -135,6 +277,16 @@ fn init(namespace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     println!("✓ Added [spruce] section to Cargo.toml");
     println!("  namespace = '{}'", namespace);
     println!("  mode = 'alpha'");
+    if !includes.is_empty() {
+        println!(
+            "  includes = [{}]",
+            includes
+                .iter()
+                .map(|s| format!("'{}'", s))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
 
     // Handle Dockerfile
     let dockerfile_exists = Path::new("Dockerfile").exists();
@@ -146,7 +298,7 @@ fn init(namespace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
             .prompt()?;
 
         if overwrite {
-            let dockerfile_content = DOCKERFILE.replace("{{IMAGE_NAME}}", &project_name);
+            let dockerfile_content = generate_dockerfile(&project_name, &includes);
             fs::write("Dockerfile", dockerfile_content)?;
             println!("✓ Overwrote Dockerfile");
         } else {
@@ -154,7 +306,7 @@ fn init(namespace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
         }
     } else {
         // Generate new Dockerfile from template
-        let dockerfile_content = DOCKERFILE.replace("{{IMAGE_NAME}}", &project_name);
+        let dockerfile_content = generate_dockerfile(&project_name, &includes);
         fs::write("Dockerfile", dockerfile_content)?;
         println!("✓ Created Dockerfile");
     }
@@ -167,10 +319,17 @@ fn init(namespace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
         namespace
     );
     println!("   mode = \"alpha\"       # version bump mode (alpha/beta/normal)");
+    if !includes.is_empty() {
+        println!(
+            "   includes = {:?}  # files to include in Docker build",
+            includes
+        );
+    }
     println!("\nNext steps:");
     println!("   - Run 'spruce build' to build the image");
     println!("   - Run 'spruce push' to push to the registry");
     println!("   - Run 'spruce mode <alpha|beta|normal>' to change mode");
+    println!("   - Run 'spruce init' again to add more files");
 
     Ok(())
 }
