@@ -29,6 +29,8 @@ enum Commands {
         /// The mode to set: alpha, beta, or normal
         mode: String,
     },
+    /// Build, commit, git push, and push Docker image in one command
+    Release,
 }
 
 /// Generate Dockerfile content based on includes list
@@ -185,13 +187,13 @@ fn handle_dockerignore(excludes: &[String]) -> Result<(), Box<dyn std::error::Er
 
         if overwrite {
             fs::write(".dockerignore", dockerignore_content)?;
-            println!("✓ Overwrote .dockerignore");
+            println!("[OK] Overwrote .dockerignore");
         } else {
             println!("  Skipped .dockerignore (kept existing)");
         }
     } else {
         fs::write(".dockerignore", dockerignore_content)?;
-        println!("✓ Created .dockerignore");
+        println!("[OK] Created .dockerignore");
     }
 
     Ok(())
@@ -205,6 +207,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Build => build(),
         Commands::Push => push(),
         Commands::Mode { mode } => set_mode(&mode),
+        Commands::Release => release(),
     }
 }
 
@@ -352,7 +355,7 @@ fn ask_for_tools(
     let mut selected = existing_tools.to_vec();
     let mut new_tools_added = false;
 
-    println!("\n🔧 Additional tools installation:");
+    println!("\nAdditional tools installation:");
     println!(
         "   (Already configured: {})",
         if existing_tools.is_empty() {
@@ -385,7 +388,7 @@ fn ask_for_tools(
             if !selected.contains(&tool.to_string()) {
                 selected.push(tool.to_string());
                 new_tools_added = true;
-                println!("  ✓ Added '{}' to additional tools", tool);
+                println!("  [OK] Added '{}' to additional tools", tool);
             } else {
                 println!("  '{}' is already in the list", tool);
             }
@@ -412,7 +415,7 @@ fn ask_for_runtime_deps(
     let mut selected = existing_deps.to_vec();
     let mut new_deps_added = false;
 
-    println!("\n📦 Additional runtime dependencies:");
+    println!("\nAdditional runtime dependencies:");
     println!(
         "   (Already configured: {})",
         if existing_deps.is_empty() {
@@ -446,7 +449,7 @@ fn ask_for_runtime_deps(
             if !selected.contains(&dep.to_string()) {
                 selected.push(dep.to_string());
                 new_deps_added = true;
-                println!("  ✓ Added '{}' to runtime dependencies", dep);
+                println!("  [OK] Added '{}' to runtime dependencies", dep);
             } else {
                 println!("  '{}' is already in the list", dep);
             }
@@ -486,7 +489,7 @@ fn ask_for_files(
         return Ok((selected, excludes));
     }
 
-    println!("\n📁 Select files/directories to include in the Docker build:");
+    println!("\nSelect files/directories to include in the Docker build:");
     println!("   (Files you skip will be excluded from the Docker build context)");
     println!(
         "   (Already included: {})",
@@ -529,7 +532,7 @@ fn ask_for_files(
 
             if !excludes.contains(&pattern.to_string()) {
                 excludes.push(pattern.to_string());
-                println!("  ✓ Added '{}' to excludes", pattern);
+                println!("  [OK] Added '{}' to excludes", pattern);
             } else {
                 println!("  '{}' is already in the list", pattern);
             }
@@ -699,7 +702,7 @@ fn init(namespace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
 
     let updated_cargo = toml::to_string_pretty(&cargo_toml)?;
     fs::write("Cargo.toml", updated_cargo)?;
-    println!("✓ Added [spruce] section to Cargo.toml");
+    println!("[OK] Added [spruce] section to Cargo.toml");
     println!("  namespace = '{}'", namespace);
     println!("  mode = 'alpha'");
     if !includes.is_empty() {
@@ -746,7 +749,7 @@ fn init(namespace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
             let dockerfile_content =
                 generate_dockerfile(&project_name, &includes, &additional_tools, &runtime_deps);
             fs::write("Dockerfile", dockerfile_content)?;
-            println!("✓ Overwrote Dockerfile");
+            println!("[OK] Overwrote Dockerfile");
         } else {
             println!("  Skipped Dockerfile (kept existing)");
         }
@@ -755,13 +758,13 @@ fn init(namespace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
         let dockerfile_content =
             generate_dockerfile(&project_name, &includes, &additional_tools, &runtime_deps);
         fs::write("Dockerfile", dockerfile_content)?;
-        println!("✓ Created Dockerfile");
+        println!("[OK] Created Dockerfile");
     }
 
     // Handle .dockerignore
     handle_dockerignore(&excludes)?;
 
-    println!("\n🎉 Initialization complete!");
+    println!("\nInitialization complete!");
     println!("   Image name: {}/{}\n", namespace, project_name);
     println!("The [spruce] section in Cargo.toml now contains:");
     println!(
@@ -847,7 +850,7 @@ fn build() -> Result<(), Box<dyn std::error::Error>> {
     let updated_cargo = toml::to_string_pretty(&cargo_toml)?;
     fs::write("Cargo.toml", updated_cargo)?;
     println!(
-        "✓ Updated Cargo.toml version: {} -> {}",
+        "[OK] Updated Cargo.toml version: {} -> {}",
         current_version, new_version
     );
     println!("  (using '{}' mode)", mode);
@@ -856,7 +859,7 @@ fn build() -> Result<(), Box<dyn std::error::Error>> {
     let full_image_name = format!("{}/{}:{}", namespace, project_name, new_version);
     let latest_image_name = format!("{}/{}:latest", namespace, project_name);
 
-    println!("\n🔨 Building Docker image: {}", full_image_name);
+    println!("\nBuilding Docker image: {}", full_image_name);
 
     cmd!(
         sh,
@@ -864,8 +867,8 @@ fn build() -> Result<(), Box<dyn std::error::Error>> {
     )
     .run()?;
 
-    println!("✓ Successfully built image: {}", full_image_name);
-    println!("✓ Tagged as: {}", latest_image_name);
+    println!("[OK] Successfully built image: {}", full_image_name);
+    println!("[OK] Tagged as: {}", latest_image_name);
 
     Ok(())
 }
@@ -898,15 +901,15 @@ fn push() -> Result<(), Box<dyn std::error::Error>> {
     let full_image_name = format!("{}/{}:{}", namespace, project_name, version);
     let latest_image_name = format!("{}/{}:latest", namespace, project_name);
 
-    println!("📤 Pushing image: {}", full_image_name);
+    println!("Pushing image: {}", full_image_name);
 
     cmd!(sh, "docker push {full_image_name}").run()?;
-    println!("✓ Pushed {}", full_image_name);
+    println!("[OK] Pushed {}", full_image_name);
 
     cmd!(sh, "docker push {latest_image_name}").run()?;
-    println!("✓ Pushed {}", latest_image_name);
+    println!("[OK] Pushed {}", latest_image_name);
 
-    println!("\n🎉 Push complete!");
+    println!("\nPush complete!");
 
     Ok(())
 }
@@ -947,13 +950,40 @@ fn set_mode(mode: &str) -> Result<(), Box<dyn std::error::Error>> {
     let updated_cargo = toml::to_string_pretty(&cargo_toml)?;
     fs::write("Cargo.toml", updated_cargo)?;
 
-    println!("✓ Set mode to '{}' in Cargo.toml [spruce] section", mode);
+    println!("[OK] Set mode to '{}' in Cargo.toml [spruce] section", mode);
     match mode {
         "alpha" => println!("  Next build will bump patch version (e.g., 0.1.0 -> 0.1.1)"),
         "beta" => println!("  Next build will bump minor version (e.g., 0.1.3 -> 0.2.0)"),
         "normal" => println!("  Next build will bump patch version (e.g., 0.1.0 -> 0.1.1)"),
         _ => {}
     }
+
+    Ok(())
+}
+
+fn release() -> Result<(), Box<dyn std::error::Error>> {
+    let sh = Shell::new()?;
+
+    // Step 1: Build the Docker image
+    println!("\nStep 1/4: Building Docker image...");
+    build()?;
+
+    // Step 2: Commit changes with "chore: update version"
+    println!("\nStep 2/4: Committing version update...");
+    cmd!(sh, "git add -A").run()?;
+    cmd!(sh, "git commit -m \"chore: update version\"").run()?;
+    println!("[OK] Committed with message: chore: update version");
+
+    // Step 3: Push to git remote
+    println!("\nStep 3/4: Pushing to git remote...");
+    cmd!(sh, "git push").run()?;
+    println!("[OK] Pushed to git remote");
+
+    // Step 4: Push Docker image
+    println!("\nStep 4/4: Pushing Docker image...");
+    push()?;
+
+    println!("\nRelease complete!");
 
     Ok(())
 }
