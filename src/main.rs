@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use inquire::Text;
 use std::fs;
 use std::path::Path;
-use xshell::{cmd, Shell};
+use xshell::{Shell, cmd};
 
 #[derive(Parser)]
 #[command(name = "spruce")]
@@ -971,7 +971,7 @@ fn release() -> Result<(), Box<dyn std::error::Error>> {
     // Step 2: Commit changes with "chore: update version"
     println!("\nStep 2/4: Committing version update...");
     cmd!(sh, "git add -A").run()?;
-    cmd!(sh, "git commit -m chore: update version").run()?;
+    cmd!(sh, "git commit -m 'chore: update version'").run()?;
     println!("[OK] Committed with message: chore: update version");
 
     // Step 3: Push to git remote
