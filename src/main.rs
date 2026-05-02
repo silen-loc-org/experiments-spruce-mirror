@@ -31,6 +31,56 @@ enum Commands {
     },
     /// Build, commit, git push, and push Docker image in one command
     Release,
+    /// Deploy the latest image on the VPS via once
+    Deploy {
+        /// Override the host from Cargo.toml (user@hostname)
+        #[arg(short, long)]
+        host: Option<String>,
+    },
+    /// Manage applications on the VPS via SSH
+    Remote {
+        #[command(subcommand)]
+        command: RemoteCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum RemoteCommands {
+    /// List installed applications on the VPS
+    Ls,
+    /// Start an application on the VPS
+    Start {
+        /// Hostname of the application (as configured in once)
+        app_host: String,
+    },
+    /// Stop an application on the VPS
+    Stop {
+        /// Hostname of the application (as configured in once)
+        app_host: String,
+    },
+    /// Remove an application from the VPS
+    Remove {
+        /// Hostname of the application (as configured in once)
+        app_host: String,
+        /// Also remove the application data volume
+        #[arg(long)]
+        remove_data: bool,
+    },
+    /// Update settings or image for a deployed application
+    Update {
+        /// Hostname of the application (as configured in once)
+        app_host: String,
+        /// New image to deploy
+        #[arg(long)]
+        image: Option<String>,
+    },
+    /// Backup an application on the VPS
+    Backup {
+        /// Hostname of the application (as configured in once)
+        app_host: String,
+        /// Filename for the backup
+        filename: String,
+    },
 }
 
 /// Generate Dockerfile content based on includes list
@@ -199,6 +249,131 @@ fn handle_dockerignore(excludes: &[String]) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
+struct SpruceConfig {
+    namespace: String,
+    project_name: String,
+    version: String,
+    host: Option<String>,
+}
+
+fn read_spruce_config() -> Result<SpruceConfig, Box<dyn std::error::Error>> {
+    let cargo_content = fs::read_to_string("Cargo.toml")?;
+    let cargo_toml: toml::Value = cargo_content.parse()?;
+
+    let spruce = cargo_toml
+        .get("spruce")
+        .ok_or("No [spruce] section found in Cargo.toml. Please run 'spruce init' first.")?;
+
+    let namespace = spruce
+        .get("namespace")
+        .and_then(|n| n.as_str())
+        .ok_or("No namespace found in [spruce] section. Please run 'spruce init' first.")?
+        .to_string();
+
+    let project_name = cargo_toml["package"]["name"]
+        .as_str()
+        .ok_or("Could not find package name in Cargo.toml")?
+        .to_string();
+
+    let version = cargo_toml["package"]["version"]
+        .as_str()
+        .ok_or("Could not find version in Cargo.toml")?
+        .to_string();
+
+    let host = spruce
+        .get("host")
+        .and_then(|h| h.as_str())
+        .map(String::from);
+
+    Ok(SpruceConfig {
+        namespace,
+        project_name,
+        version,
+        host,
+    })
+}
+
+fn ssh_exec(sh: &Shell, host: &str, command: &str) -> Result<(), Box<dyn std::error::Error>> {
+    cmd!(sh, "ssh {host} ONCE_REDUCED_MOTION=true {command}").run()?;
+    Ok(())
+}
+
+fn deploy(host_override: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
+    let sh = Shell::new()?;
+    let config = read_spruce_config()?;
+
+    let host = host_override.or(config.host).ok_or(
+        "No VPS host configured. Add 'host = \"user@hostname\"' to [spruce] section in Cargo.toml or use --host",
+    )?;
+
+    let full_image = format!(
+        "{}/{}:{}",
+        config.namespace, config.project_name, config.version
+    );
+
+    println!("Deploying {} on {}...", full_image, host);
+    ssh_exec(&sh, &host, &format!("once deploy {full_image}"))?;
+    println!("[OK] Deployed {} on {}", full_image, host);
+
+    Ok(())
+}
+
+fn remote(command: &RemoteCommands) -> Result<(), Box<dyn std::error::Error>> {
+    let sh = Shell::new()?;
+    let config = read_spruce_config()?;
+    let host = config.host.ok_or(
+        "No VPS host configured. Add 'host = \"user@hostname\"' to [spruce] section in Cargo.toml",
+    )?;
+
+    match command {
+        RemoteCommands::Ls => {
+            ssh_exec(&sh, &host, "once list")?;
+        }
+        RemoteCommands::Start { app_host } => {
+            println!("Starting {} on {}...", app_host, host);
+            ssh_exec(&sh, &host, &format!("once start {app_host}"))?;
+        }
+        RemoteCommands::Stop { app_host } => {
+            println!("Stopping {} on {}...", app_host, host);
+            ssh_exec(&sh, &host, &format!("once stop {app_host}"))?;
+        }
+        RemoteCommands::Remove {
+            app_host,
+            remove_data,
+        } => {
+            let data_flag = if *remove_data { " --remove-data" } else { "" };
+            println!("Removing {} on {}...", app_host, host);
+            ssh_exec(&sh, &host, &format!("once remove {app_host}{data_flag}"))?;
+        }
+        RemoteCommands::Update { app_host, image } => {
+            if let Some(img) = image {
+                println!("Updating {} (image: {}) on {}...", app_host, img, host);
+                ssh_exec(
+                    &sh,
+                    &host,
+                    &format!("once update {app_host} --image {img}"),
+                )?;
+            } else {
+                println!("Updating {} on {}...", app_host, host);
+                ssh_exec(&sh, &host, &format!("once update {app_host}"))?;
+            }
+        }
+        RemoteCommands::Backup {
+            app_host,
+            filename,
+        } => {
+            println!("Backing up {} on {}...", app_host, host);
+            ssh_exec(
+                &sh,
+                &host,
+                &format!("once backup {app_host} {filename}"),
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
@@ -208,6 +383,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Push => push(),
         Commands::Mode { mode } => set_mode(&mode),
         Commands::Release => release(),
+        Commands::Deploy { host } => deploy(host),
+        Commands::Remote { command } => remote(&command),
     }
 }
 
@@ -654,13 +831,25 @@ fn init(namespace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     // Ask for additional runtime dependencies
     let (runtime_deps, _new_runtime_deps_added) = ask_for_runtime_deps(&existing_runtime_deps)?;
 
-    // Add or update [spruce] section with namespace, mode, includes, and additional_tools
+    // Ask for VPS host
+    let vps_host: String = Text::new("Enter VPS host (e.g., user@myvps, leave empty to skip):")
+        .with_help_message("This is used by 'spruce deploy' and 'spruce remote' to SSH into your VPS")
+        .with_default("")
+        .prompt()?
+        .trim()
+        .to_string();
+
+    // Add or update [spruce] section with namespace, mode, host, includes, and additional_tools
     let mut spruce_table = toml::map::Map::new();
     spruce_table.insert(
         "namespace".to_string(),
         toml::Value::String(namespace.clone()),
     );
     spruce_table.insert("mode".to_string(), toml::Value::String("alpha".to_string()));
+
+    if !vps_host.is_empty() {
+        spruce_table.insert("host".to_string(), toml::Value::String(vps_host.clone()));
+    }
 
     // Store includes as an array
     let includes_array: Vec<toml::Value> = includes
@@ -705,6 +894,9 @@ fn init(namespace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     println!("[OK] Added [spruce] section to Cargo.toml");
     println!("  namespace = '{}'", namespace);
     println!("  mode = 'alpha'");
+    if !vps_host.is_empty() {
+        println!("  host = '{}'", vps_host);
+    }
     if !includes.is_empty() {
         println!(
             "  includes = [{}]",
@@ -793,6 +985,8 @@ fn init(namespace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     println!("\nNext steps:");
     println!("   - Run 'spruce build' to build the image");
     println!("   - Run 'spruce push' to push to the registry");
+    println!("   - Run 'spruce deploy' to deploy on your VPS");
+    println!("   - Run 'spruce remote ls' to list apps on your VPS");
     println!("   - Run 'spruce mode <alpha|beta|normal>' to change mode");
     println!("   - Run 'spruce init' again to add more files or tools");
 
