@@ -254,6 +254,7 @@ struct SpruceConfig {
     project_name: String,
     version: String,
     host: Option<String>,
+    domain: Option<String>,
 }
 
 fn read_spruce_config() -> Result<SpruceConfig, Box<dyn std::error::Error>> {
@@ -285,11 +286,17 @@ fn read_spruce_config() -> Result<SpruceConfig, Box<dyn std::error::Error>> {
         .and_then(|h| h.as_str())
         .map(String::from);
 
+    let domain = spruce
+        .get("domain")
+        .and_then(|d| d.as_str())
+        .map(String::from);
+
     Ok(SpruceConfig {
         namespace,
         project_name,
         version,
         host,
+        domain,
     })
 }
 
@@ -311,9 +318,14 @@ fn deploy(host_override: Option<String>) -> Result<(), Box<dyn std::error::Error
         config.namespace, config.project_name, config.version
     );
 
-    println!("Deploying {} on {}...", full_image, host);
-    ssh_exec(&sh, &host, &format!("once deploy {full_image}"))?;
-    println!("[OK] Deployed {} on {}", full_image, host);
+    let app_host = match &config.domain {
+        Some(domain) => format!("{}.{}", config.project_name, domain),
+        None => format!("{}.localhost", config.project_name),
+    };
+
+    println!("Updating {} on {}...", full_image, host);
+    ssh_exec(&sh, &host, &format!("once update {app_host} --image {full_image}"))?;
+    println!("[OK] Updated {} on {}", full_image, host);
 
     Ok(())
 }
@@ -839,6 +851,14 @@ fn init(namespace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
         .trim()
         .to_string();
 
+    // Ask for domain
+    let domain: String = Text::new("Enter domain (e.g., silenlocatelli.ch, leave empty to skip):")
+        .with_help_message("Used by 'spruce deploy' to construct the app hostname as <name>.<domain>")
+        .with_default("")
+        .prompt()?
+        .trim()
+        .to_string();
+
     // Add or update [spruce] section with namespace, mode, host, includes, and additional_tools
     let mut spruce_table = toml::map::Map::new();
     spruce_table.insert(
@@ -849,6 +869,10 @@ fn init(namespace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
 
     if !vps_host.is_empty() {
         spruce_table.insert("host".to_string(), toml::Value::String(vps_host.clone()));
+    }
+
+    if !domain.is_empty() {
+        spruce_table.insert("domain".to_string(), toml::Value::String(domain.clone()));
     }
 
     // Store includes as an array
@@ -896,6 +920,9 @@ fn init(namespace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     println!("  mode = 'alpha'");
     if !vps_host.is_empty() {
         println!("  host = '{}'", vps_host);
+    }
+    if !domain.is_empty() {
+        println!("  domain = '{}'", domain);
     }
     if !includes.is_empty() {
         println!(
