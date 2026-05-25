@@ -37,50 +37,6 @@ enum Commands {
         #[arg(short, long)]
         host: Option<String>,
     },
-    /// Manage applications on the VPS via SSH
-    Remote {
-        #[command(subcommand)]
-        command: RemoteCommands,
-    },
-}
-
-#[derive(Subcommand)]
-enum RemoteCommands {
-    /// List installed applications on the VPS
-    Ls,
-    /// Start an application on the VPS
-    Start {
-        /// Hostname of the application (as configured in once)
-        app_host: String,
-    },
-    /// Stop an application on the VPS
-    Stop {
-        /// Hostname of the application (as configured in once)
-        app_host: String,
-    },
-    /// Remove an application from the VPS
-    Remove {
-        /// Hostname of the application (as configured in once)
-        app_host: String,
-        /// Also remove the application data volume
-        #[arg(long)]
-        remove_data: bool,
-    },
-    /// Update settings or image for a deployed application
-    Update {
-        /// Hostname of the application (as configured in once)
-        app_host: String,
-        /// New image to deploy
-        #[arg(long)]
-        image: Option<String>,
-    },
-    /// Backup an application on the VPS
-    Backup {
-        /// Hostname of the application (as configured in once)
-        app_host: String,
-        /// Filename for the backup
-        filename: String,
-    },
 }
 
 /// Generate Dockerfile content based on includes list
@@ -330,62 +286,6 @@ fn deploy(host_override: Option<String>) -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
-fn remote(command: &RemoteCommands) -> Result<(), Box<dyn std::error::Error>> {
-    let sh = Shell::new()?;
-    let config = read_spruce_config()?;
-    let host = config.host.ok_or(
-        "No VPS host configured. Add 'host = \"user@hostname\"' to [spruce] section in Cargo.toml",
-    )?;
-
-    match command {
-        RemoteCommands::Ls => {
-            ssh_exec(&sh, &host, "once list")?;
-        }
-        RemoteCommands::Start { app_host } => {
-            println!("Starting {} on {}...", app_host, host);
-            ssh_exec(&sh, &host, &format!("once start {app_host}"))?;
-        }
-        RemoteCommands::Stop { app_host } => {
-            println!("Stopping {} on {}...", app_host, host);
-            ssh_exec(&sh, &host, &format!("once stop {app_host}"))?;
-        }
-        RemoteCommands::Remove {
-            app_host,
-            remove_data,
-        } => {
-            let data_flag = if *remove_data { " --remove-data" } else { "" };
-            println!("Removing {} on {}...", app_host, host);
-            ssh_exec(&sh, &host, &format!("once remove {app_host}{data_flag}"))?;
-        }
-        RemoteCommands::Update { app_host, image } => {
-            if let Some(img) = image {
-                println!("Updating {} (image: {}) on {}...", app_host, img, host);
-                ssh_exec(
-                    &sh,
-                    &host,
-                    &format!("once update {app_host} --image {img}"),
-                )?;
-            } else {
-                println!("Updating {} on {}...", app_host, host);
-                ssh_exec(&sh, &host, &format!("once update {app_host}"))?;
-            }
-        }
-        RemoteCommands::Backup {
-            app_host,
-            filename,
-        } => {
-            println!("Backing up {} on {}...", app_host, host);
-            ssh_exec(
-                &sh,
-                &host,
-                &format!("once backup {app_host} {filename}"),
-            )?;
-        }
-    }
-
-    Ok(())
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
@@ -396,7 +296,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Mode { mode } => set_mode(&mode),
         Commands::Release => release(),
         Commands::Deploy { host } => deploy(host),
-        Commands::Remote { command } => remote(&command),
     }
 }
 
@@ -845,7 +744,7 @@ fn init(namespace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
 
     // Ask for VPS host
     let vps_host: String = Text::new("Enter VPS host (e.g., user@myvps, leave empty to skip):")
-        .with_help_message("This is used by 'spruce deploy' and 'spruce remote' to SSH into your VPS")
+        .with_help_message("This is used by 'spruce deploy' to SSH into your VPS")
         .with_default("")
         .prompt()?
         .trim()
@@ -1013,7 +912,6 @@ fn init(namespace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     println!("   - Run 'spruce build' to build the image");
     println!("   - Run 'spruce push' to push to the registry");
     println!("   - Run 'spruce deploy' to deploy on your VPS");
-    println!("   - Run 'spruce remote ls' to list apps on your VPS");
     println!("   - Run 'spruce mode <alpha|beta|normal>' to change mode");
     println!("   - Run 'spruce init' again to add more files or tools");
 
