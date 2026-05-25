@@ -16,6 +16,11 @@ build:
 test:
     cargo test
 
+# Run clippy and tests
+verify:
+    cargo clippy -- -D warnings
+    cargo test
+
 # Clean build artifacts
 clean:
     cargo clean
