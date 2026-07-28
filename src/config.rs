@@ -4,8 +4,6 @@ pub struct SpruceConfig {
     pub namespace: String,
     pub project_name: String,
     pub version: String,
-    pub host: Option<String>,
-    pub domain: Option<String>,
 }
 
 pub fn read_spruce_config() -> Result<SpruceConfig, Box<dyn std::error::Error>> {
@@ -32,21 +30,9 @@ pub fn read_spruce_config() -> Result<SpruceConfig, Box<dyn std::error::Error>> 
         .ok_or("Could not find version in Cargo.toml")?
         .to_string();
 
-    let host = spruce
-        .get("host")
-        .and_then(|h| h.as_str())
-        .map(String::from);
-
-    let domain = spruce
-        .get("domain")
-        .and_then(|d| d.as_str())
-        .map(String::from);
-
     Ok(SpruceConfig {
         namespace,
         project_name,
         version,
-        host,
-        domain,
     })
 }

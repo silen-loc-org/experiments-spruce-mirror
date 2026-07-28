@@ -1,7 +1,6 @@
 mod commands;
 mod config;
 mod docker;
-mod ssh;
 mod version;
 
 use clap::{Parser, Subcommand};
@@ -33,12 +32,6 @@ enum Commands {
     },
     /// Build, commit, git push, and push Docker image in one command
     Release,
-    /// Deploy the latest image on the VPS via once
-    Deploy {
-        /// Override the host from Cargo.toml (user@hostname)
-        #[arg(short, long)]
-        host: Option<String>,
-    },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -50,7 +43,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Push => commands::push::push(),
         Commands::Mode { mode } => commands::mode::set_mode(&mode),
         Commands::Release => commands::release::release(),
-        Commands::Deploy { host } => commands::deploy::deploy(host),
     }
 }
 
